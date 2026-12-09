@@ -185,7 +185,8 @@ def make_specialist_tools(
             try:
                 result = await market_agent.ainvoke({"messages": [{"role": "user", "content": task}]})
                 finding = result["structured_response"]
-            except Exception as error:
+            # A specialist graph or model SDK failure must still leave an unavailable finding.
+            except Exception as error:  # noqa: BLE001
                 logger.warning("Market Agent failed (%s).", type(error).__name__)
         return save_finding("market", finding, runtime)
 

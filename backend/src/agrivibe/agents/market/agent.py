@@ -61,7 +61,8 @@ class MarketReport(AgentMiddleware):
             request = request.override(tool_call={**call, "args": args})
         try:
             return await handler(request)
-        except Exception as error:
+        # The adapter propagates transport and result conversion failures without a common base.
+        except Exception as error:  # noqa: BLE001
             logger.warning("Market MCP tool %s failed (%s).", call["name"], type(error).__name__)
             return ToolMessage(UNAVAILABLE, tool_call_id=call["id"], name=call["name"], status="error")
 
