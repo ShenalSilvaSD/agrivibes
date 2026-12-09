@@ -91,7 +91,8 @@ async def load_market_tools(url: str | FastMCP | None) -> list[BaseTool]:
             MARKET_DISCOVERY_TIMEOUT_S,
         )
         return []
-    except Exception as error:
+    # Optional discovery must tolerate transport, schema adaptation, and session cleanup failures.
+    except Exception as error:  # noqa: BLE001
         logger.warning(
             "Market MCP discovery failed (%s); continuing without market tools.", type(error).__name__
         )
