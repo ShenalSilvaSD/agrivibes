@@ -10,7 +10,14 @@ from agrivibe import dependencies
 from agrivibe.agents.market import agent as market_agent
 from agrivibe.config import Settings
 from agrivibe.core.mcp import load_market_tools
-from tests.fakes import FakeVectorStore, ScriptedChatModel, load_fake_fieldsat
+from agrivibe.main import app
+from tests.fakes import (
+    FakeVectorStore,
+    ScriptedChatModel,
+    ScriptedOrchestratorModel,
+    load_fake_fieldsat,
+    question_details,
+)
 
 MARKET_PRICE = {
     "variety": "Nadu", "week_start": "2026-11-30", "market_price": 124,
@@ -48,8 +55,10 @@ def call(tool_name, **args):
     return AIMessage(content="", tool_calls=[{"name": tool_name, "args": args, "id": tool_name}])
 
 
-async def run_chat(monkeypatch, replies, server, message="Check the market."):
-    model = ScriptedChatModel(replies=replies)
+async def market_chat_service(monkeypatch, replies, server, details=None):
+    model = ScriptedOrchestratorModel(
+        replies=replies, question_model=ScriptedChatModel(replies=[details or question_details("price_lookup")]),
+    )
     monkeypatch.setattr(dependencies, "create_chat_model", lambda settings: model)
     monkeypatch.setattr(dependencies, "get_vector_store", FakeVectorStore)
     monkeypatch.setattr(dependencies, "get_reranker", lambda: None)
@@ -58,6 +67,11 @@ async def run_chat(monkeypatch, replies, server, message="Check the market."):
     service = dependencies.build_chat_service(
         settings, await load_fake_fieldsat(), market_tools=await load_market_tools(server)
     )
+    return service, model
+
+
+async def run_chat(monkeypatch, replies, server, message="Check the market.", *, details=None):
+    service, model = await market_chat_service(monkeypatch, replies, server, details)
     return await service.chat(message, user_id="farmer-market-test"), model
 
 
@@ -145,6 +159,7 @@ def test_last_week_price_calls_market_only(monkeypatch, instant, expected_monday
     ], fake_market(requests), message="What was the price of Nadu rice last week?"))
 
     assert reply.tools_called == ["ask_market_agent"]
+    assert reply.status == "answered"
     assert reply.requirements is None
     assert requests == [("market", "Nadu", expected_monday)]
     assert reply.findings["market"].data == {"lookups": [expected_lookup]}
@@ -153,18 +168,26 @@ def test_last_week_price_calls_market_only(monkeypatch, instant, expected_monday
         assert "unavailable" in reply.findings["market"].summary
 
 
-def test_guaranteed_price_calls_market_only(monkeypatch):
+def test_guaranteed_price_calls_market_only(client, monkeypatch):
     requests = []
-    reply, _ = asyncio.run(run_chat(monkeypatch, [
+    service, _ = asyncio.run(market_chat_service(monkeypatch, [
         call("ask_market_agent", task="Look up the guaranteed price for Nadu."),
         call("get_guaranteed_price", variety="Nadu"),
         AIMessage(content="Lookup complete."),
         AIMessage(content="The synthetic demo guaranteed price is 110 LKR/kg."),
-    ], fake_market(requests), message="What is the guaranteed price for Nadu rice?"))
+    ], fake_market(requests)))
+    monkeypatch.setitem(app.dependency_overrides, dependencies.get_chat_service, lambda: service)
 
-    assert reply.tools_called == ["ask_market_agent"]
-    assert reply.requirements is None
-    assert set(reply.findings) == {"market"}
+    response = client.post("/chat", json={
+        "message": "What is the guaranteed price for Nadu rice?", "user_id": "farmer-market-test",
+    })
+
+    assert response.status_code == 200
+    reply = response.json()
+    assert reply["tools_called"] == ["ask_market_agent"]
+    assert reply["status"] == "answered"
+    assert reply["requirements"] is None
+    assert set(reply["findings"]) == {"market"}
     assert requests == [("guaranteed", "Nadu")]
 
 
@@ -182,7 +205,8 @@ def test_sell_or_wait_runs_advisory_after_market_and_weather_without_guessing_va
         call("ask_advisory_agent", decision="Sell the harvest now or wait two weeks?"),
         AIMessage(content="Check transport timing because rain is expected (weather). Confirm your variety and "
                   "the current offer before deciding, since price information is unavailable (market)."),
-    ], fake_market(requests), message="Should I sell my harvest now or wait two weeks? My field is Minneriya."))
+    ], fake_market(requests), message="Should I sell my harvest now or wait two weeks? My field is Minneriya.",
+        details=question_details("sell_or_wait", "Minneriya")))
 
     assert reply.tools_called == ["save_requirements", "ask_market_agent", "ask_weather_agent", "ask_advisory_agent"]
     assert requests == []
@@ -203,7 +227,7 @@ def test_top_dressing_keeps_knowledge_only_route(monkeypatch):
         call("ask_knowledge_agent", question=question),
         call("CitedAnswer", found=False, sentences=[]),
         AIMessage(content="The knowledge base does not cover this."),
-    ], fake_market(requests), message=question))
+    ], fake_market(requests), message=question, details=question_details("knowledge", "Minneriya")))
 
     assert reply.tools_called == ["ask_knowledge_agent"]
     assert set(reply.findings) == {"knowledge"}

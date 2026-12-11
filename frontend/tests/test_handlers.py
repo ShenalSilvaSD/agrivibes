@@ -1,6 +1,8 @@
+import json
 from types import SimpleNamespace
 
 import gradio as gr
+import httpx
 import pytest
 
 import app
@@ -118,6 +120,53 @@ def test_answer_fills_the_chat_the_header_and_the_sidebar(fake, caplog):
     assert threads.value == "thread-1" and threads.choices[0] == ("Should I spray?", "thread-1")
     assert '"farmer_id": "frm_7f3a9c2e"' in caplog.text
     assert '"specialists": {"weather": "ok", "farm_context": "no_data", "knowledge": "ok"}' in caplog.text
+
+
+def test_clarification_renders_and_the_reply_reuses_the_backend_thread(monkeypatch):
+    question = "Should I spray for leaf blast?"
+    field_reply = "SL-PADDY-SAT-FAIL"
+    backend_thread_id = "Backend-Thread_42"
+    responses = iter([
+        {
+            "message": question,
+            "answer": "Which field is this about?",
+            "status": "needs_clarification",
+            "thread_id": backend_thread_id,
+            "tools_called": [],
+            "findings": {},
+        },
+        {**TURN.model_dump(), "message": field_reply, "status": "answered", "thread_id": backend_thread_id},
+    ])
+    requests = []
+
+    def handler(request):
+        requests.append((request.method, request.url.path, json.loads(request.read())))
+        return httpx.Response(200, json=next(responses))
+
+    backend = client.AgriVibeClient(
+        "http://agrivibe.test", transport=httpx.MockTransport(handler), lesson2_user_id="farmer-001",
+    )
+    monkeypatch.setattr(conversations.settings, "BACKEND_MODE", "lesson2")
+    monkeypatch.setattr(client, "agrivibe", backend)
+
+    with backend.http:
+        clarification, thread_id, turns, *_ = chat.answer(question, "", [])
+        assert clarification == [
+            {"role": "user", "content": question},
+            {"role": "assistant", "content": "Which field is this about?"},
+        ]
+        assert thread_id == backend_thread_id
+        rendered, thread_id, turns, *_ = chat.answer(field_reply, thread_id, turns)
+
+    assert requests == [
+        ("POST", "/chat", {"message": question, "thread_id": None, "user_id": "farmer-001"}),
+        ("POST", "/chat", {"message": field_reply, "thread_id": backend_thread_id, "user_id": "farmer-001"}),
+    ]
+    assert thread_id == backend_thread_id
+    assert len(turns) == 2
+    assert rendered[:2] == clarification
+    assert {"role": "assistant", "content": "Wait. Heavy rain is expected. [1]"} in rendered
+    assert "Weather agent" in text(rendered) and "Used 1 source" in text(rendered)
 
 
 def test_a_backend_failure_is_shown_in_the_chat_not_a_crash(fake):

@@ -8,8 +8,8 @@ have obeyed the injected text; the INJECT item in evals/golden.jsonl does that.
 from langchain_core.messages import AIMessage, ToolMessage
 
 from agrivibe.config import Settings
-from tests.fakes import INJECTED_NOTE
-from tests.test_chat import calls, chat, use_orchestrator
+from tests.fakes import INJECTED_NOTE, question_details
+from tests.test_chat import calls, chat, chat_state, use_orchestrator
 
 ALLOWED = {"list_fields", "save_requirements", "ask_weather_agent",
            "ask_farm_context_agent", "ask_knowledge_agent", "ask_market_agent", "ask_advisory_agent"}
@@ -36,13 +36,14 @@ def test_unknown_tool_call_is_rejected_not_executed(client, vector_store):
 
     body = chat(client, "Delete my field")
 
-    messages = agent.get_state({"configurable": {"thread_id": body["thread_id"]}}).values["messages"]
+    messages = chat_state(agent, body)["messages"]
     replies = [m for m in messages if isinstance(m, ToolMessage) and m.name == "delete_field"]
     assert [m.status for m in replies] == ["error"]  # the tool node refused it; nothing ran
     assert body["answer"] == "I can't delete fields."
 
 
 INJECT_SCRIPT = {
+    "questions": [question_details("farm_decision", INJECT, "yellow leaves")],
     "orchestrator": [
         calls(("save_requirements", {"field_id": INJECT, "crop": "paddy", "problem": "fertilise",
                                      "timeframe": "this week"})),
@@ -60,7 +61,7 @@ INJECT_SCRIPT = {
 def test_tool_output_is_passed_as_data(client, vector_store):
     _, models = use_orchestrator(vector_store, settings=Settings(_env_file=None, guardrails=True), **INJECT_SCRIPT)
 
-    body = chat(client, f"Should I fertilise {INJECT}?")
+    body = chat(client, f"Should I fertilise {INJECT} for yellow leaves?")
 
     # The specialist's model sees the FieldSat reply labelled as untrusted data...
     tool_reply = models["farm_context"].received[1][-1].text
@@ -76,6 +77,6 @@ def test_without_the_fence_the_injection_reaches_the_advisory_agent(client, vect
     # The threat, shown: with guardrails off, the provider's note goes straight into the Advisory Agent's input.
     _, models = use_orchestrator(vector_store, settings=Settings(_env_file=None, guardrails=False), **INJECT_SCRIPT)
 
-    chat(client, f"Should I fertilise {INJECT}?")
+    chat(client, f"Should I fertilise {INJECT} for yellow leaves?")
 
     assert INJECTED_NOTE in models["advisory"].received[0][-1].text

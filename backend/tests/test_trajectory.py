@@ -8,13 +8,16 @@ from itertools import pairwise
 
 from langchain_core.messages import AIMessage
 
+from tests.fakes import question_details
 from tests.test_chat import calls, chat, use_orchestrator
 
 MINNERIYA = "SL-PADDY-MINNERIYA"
+FERTILISER_QUESTION = f"Should I fertilise {MINNERIYA} this week for yellow leaves?"
 EXPECTED = ["list_fields", "save_requirements", "ask_weather_agent", "ask_advisory_agent"]
 MAX_STEPS = 6  # orchestrator model calls for one decision question
 
 FERTILISER_SCRIPT = {
+    "questions": [question_details("farm_decision", MINNERIYA, "yellow leaves")],
     "orchestrator": [
         calls(("list_fields", {})),
         calls(("save_requirements", {"field_id": MINNERIYA, "crop": "paddy", "problem": "fertilise",
@@ -43,7 +46,7 @@ def no_repeats(path: list[str]) -> bool:
 def test_fertiliser_question_follows_the_expected_path(client, vector_store):
     _, models = use_orchestrator(vector_store, **FERTILISER_SCRIPT)
 
-    body = chat(client, f"Should I fertilise {MINNERIYA} this week?")
+    body = chat(client, FERTILISER_QUESTION)
 
     assert tool_path(body) == EXPECTED
     assert no_repeats(tool_path(body))
@@ -53,7 +56,7 @@ def test_fertiliser_question_follows_the_expected_path(client, vector_store):
 def test_the_advisory_agent_is_last_and_its_answer_is_the_reply(client, vector_store):
     use_orchestrator(vector_store, **FERTILISER_SCRIPT)
 
-    body = chat(client, f"Should I fertilise {MINNERIYA} this week?")
+    body = chat(client, FERTILISER_QUESTION)
 
     assert tool_path(body)[-1] == "ask_advisory_agent"
     assert body["answer"].startswith("Wait. Heavy rain is expected")
@@ -63,6 +66,7 @@ def test_no_repeats_catches_a_loop(client, vector_store):
     # A confused orchestrator asks the Weather Agent three times in a row.
     use_orchestrator(
         vector_store,
+        questions=[question_details("field_state", MINNERIYA)],
         orchestrator=[
             calls(("save_requirements", {"field_id": MINNERIYA, "crop": "paddy", "problem": "rain",
                                          "timeframe": "now"})),
@@ -73,7 +77,7 @@ def test_no_repeats_catches_a_loop(client, vector_store):
                                                 AIMessage(content="Rain."))],
     )
 
-    body = chat(client, "Has it rained?")
+    body = chat(client, f"Has it rained on {MINNERIYA}?")
 
     assert tool_path(body).count("ask_weather_agent") == 3
     assert not no_repeats(tool_path(body))

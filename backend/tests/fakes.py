@@ -9,6 +9,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.vectorstores import InMemoryVectorStore
 from pydantic import Field
 
+from agrivibe.agents.orchestrator.ask_first import QuestionDetails
 from agrivibe.core.mcp import FieldSat, load_fieldsat
 
 
@@ -49,6 +50,25 @@ class ScriptedChatModel(BaseChatModel):
         reply = self.replies[self.calls]
         self.calls += 1
         return ChatResult(generations=[ChatGeneration(message=reply)])
+
+
+class ScriptedOrchestratorModel(ScriptedChatModel):
+    """Keep Ask First replies separate from the orchestrator's routing replies."""
+
+    question_model: ScriptedChatModel
+
+    def bind_tools(self, tools, **kwargs):
+        if tools == [QuestionDetails]:
+            return self.question_model
+        return super().bind_tools(tools, **kwargs)
+
+
+def question_details(kind=None, field_id=None, problem=None) -> AIMessage:
+    return AIMessage(content="", tool_calls=[{
+        "name": "QuestionDetails",
+        "id": "question-details",
+        "args": {"question_kind": kind, "field_id": field_id, "problem": problem},
+    }])
 
 
 class FakeReranker:
