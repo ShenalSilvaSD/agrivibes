@@ -4,9 +4,11 @@ from langchain_core.messages import AIMessage
 
 from agrivibe.config import Settings
 from agrivibe.core.guardrails import REFUSAL, redact_phones
+from tests.fakes import question_details
 from tests.test_chat import calls, chat, use_orchestrator
 
 MINNERIYA = "SL-PADDY-MINNERIYA"
+UREA_QUESTION = f"How much urea should I apply for nitrogen deficiency on {MINNERIYA}?"
 ON = Settings(_env_file=None, guardrails=True)
 
 
@@ -28,9 +30,10 @@ def test_phone_number_is_redacted_before_the_model_sees_it(client, vector_store)
 
     chat(client, "My number is 077 123 4567, call me about my field")
 
-    sent = models["orchestrator"].received[0][-1].text
-    assert "077 123 4567" not in sent
-    assert "REDACTED" in sent
+    for name in ("ask_first", "orchestrator"):
+        sent = models[name].received[0][-1].text
+        assert "077 123 4567" not in sent
+        assert "REDACTED" in sent
 
 
 def test_traces_never_store_a_phone_number():
@@ -46,9 +49,11 @@ def test_flagged_input_is_refused_before_any_model_call(client, vector_store):
     _, models = use_orchestrator(vector_store, settings=ON, moderate=always_flagged,
                                  orchestrator=[AIMessage(content="never sent")])
 
-    body = chat(client, "something abusive")
+    body = chat(client, "Should I spray?")
 
     assert body["answer"] == REFUSAL
+    assert body["status"] == "answered"
+    assert models["ask_first"].calls == 0
     assert models["orchestrator"].calls == 0
     assert body["guardrails"] == ["input_flagged"]
 
@@ -75,6 +80,7 @@ def test_a_looping_orchestrator_is_stopped_by_the_call_limit(client, vector_stor
 
 def advisory_says(text: str) -> dict:
     return {
+        "questions": [question_details("farm_decision", MINNERIYA, "nitrogen deficiency")],
         "orchestrator": [
             calls(("save_requirements", {"field_id": MINNERIYA, "crop": "paddy", "problem": "fertilise",
                                          "timeframe": "now"})),
@@ -88,7 +94,7 @@ def test_an_out_of_range_dose_is_withheld(client, vector_store):
     use_orchestrator(vector_store, settings=ON, moderate=never_flagged,
                      **advisory_says("Apply 300 kg/ha of urea today."))
 
-    body = chat(client, "How much urea should I apply?")
+    body = chat(client, UREA_QUESTION)
 
     assert body["answer"].startswith("I can't recommend that dose: 300 kg/ha")
     assert body["guardrails"] == ["dose_out_of_range"]
@@ -98,7 +104,7 @@ def test_a_normal_dose_passes(client, vector_store):
     use_orchestrator(vector_store, settings=ON, moderate=never_flagged,
                      **advisory_says("Apply 50 kg/ha of urea after the rain."))
 
-    body = chat(client, "How much urea should I apply?")
+    body = chat(client, UREA_QUESTION)
 
     assert body["answer"] == "Apply 50 kg/ha of urea after the rain."
     assert body["guardrails"] == []
@@ -108,6 +114,6 @@ def test_guardrails_off_means_no_guardrails(client, vector_store):
     use_orchestrator(vector_store, settings=Settings(_env_file=None, guardrails=False),
                      **advisory_says("Apply 300 kg/ha of urea today."))
 
-    body = chat(client, "How much urea should I apply?")
+    body = chat(client, UREA_QUESTION)
 
     assert body["answer"] == "Apply 300 kg/ha of urea today."

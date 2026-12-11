@@ -5,6 +5,7 @@ from agrivibe.core.tracing import create_tracer
 from agrivibe.dependencies import get_chat_service
 from agrivibe.main import app
 from agrivibe.service.chatting import ChatService
+from tests.fakes import question_details
 from tests.test_chat import FIELD_STATE, chat, use_orchestrator
 
 
@@ -36,11 +37,25 @@ def test_one_chat_is_one_trace_with_the_farmer_and_the_thread(client, vector_sto
 
     names = [name for name, _ in tracer.runs]
     assert names[0] == "chat"
-    # The specialists run inside their tools, so their model calls reach the same tracer.
-    assert names.count("chat model") == 7
+    # Ask First and the specialists reach the same tracer as the orchestrator.
+    assert names.count("chat model") == 8
     for _, metadata in tracer.runs:
         assert metadata["langfuse_session_id"] == body["thread_id"]
         assert metadata["langfuse_user_id"] == "farmer-007"
+
+
+def test_clarification_uses_the_active_thread_and_trace(client, vector_store):
+    agent, _ = use_orchestrator(vector_store, questions=[question_details("farm_decision")])
+    tracer = RecordingTracer()
+    service = ChatService(agent, tracer)
+    app.dependency_overrides[get_chat_service] = lambda: service
+
+    body = chat(client, "Should I spray?", thread_id="active-thread")
+
+    assert body["status"] == "needs_clarification"
+    assert body["thread_id"] == "active-thread"
+    assert [name for name, _ in tracer.runs].count("chat model") == 1
+    assert all(metadata["langfuse_session_id"] == body["thread_id"] for _, metadata in tracer.runs)
 
 
 def test_prompt_link_is_rendered_before_each_model_with_the_same_parent():
