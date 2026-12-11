@@ -3,7 +3,7 @@ from uuid import uuid4
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import AIMessage, BaseMessage
 
-from agrivibe.agents.orchestrator.memory import FarmerContext
+from agrivibe.agents.orchestrator.memory import FarmerContext, checkpoint_thread_id
 from agrivibe.core.guardrails import start_recording
 from agrivibe.core.tracing import Observability, run_config
 from agrivibe.models.chat import ChatResponse
@@ -63,19 +63,23 @@ class ChatService:
         if self.observability is not None:
             trace_id, tracer = self.observability.new_trace()
         events = start_recording()  # guardrails and tool errors append here during the run
+        config = run_config("chat", thread_id, tracer, user_id, self.tags)
+        config["configurable"] = {"thread_id": checkpoint_thread_id(user_id, thread_id)}
         result = await self.orchestrator.ainvoke(
             # The empty findings clear the last question's evidence (see merge_findings).
             {"messages": [{"role": "user", "content": message}], "findings": {}},
-            run_config("chat", thread_id, tracer, user_id, self.tags),
+            config,
             context=FarmerContext(user_id=user_id),
         )
         if self.observability is not None and trace_id is not None:
             self.observability.record_events(trace_id, events)
+        reply = result["messages"][-1]
         return ChatResponse(
             message=message,
             user_id=user_id,
             thread_id=thread_id,
-            answer=result["messages"][-1].text,
+            answer=reply.text,
+            status="needs_clarification" if reply.response_metadata.get("needs_clarification") else "answered",
             tools_called=tools_called(current_turn(result["messages"])),
             requirements=result.get("requirements"),
             findings=result.get("findings") or {},
