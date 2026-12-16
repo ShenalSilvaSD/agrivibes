@@ -27,6 +27,7 @@ GUARANTEED_PRICE = {
     "variety": "Nadu", "guaranteed_price": 110, "currency": "LKR", "unit": "kg", "is_synthetic": True,
 }
 MISSING_WEEK = {"status": "unavailable", "reason": "No market price for that variety and week."}
+UNKNOWN_VARIETY = {"status": "unavailable", "reason": "Unknown variety."}
 
 
 def fake_market(requests=None):
@@ -38,15 +39,21 @@ def fake_market(requests=None):
             requests.append(("market", variety, week_start))
         if variety == "offline":
             raise ToolError("Market service failed.")
+        if variety not in ("Nadu", "Samba"):
+            return UNKNOWN_VARIETY
         if week_start != MARKET_PRICE["week_start"]:
             return MISSING_WEEK
+        if variety == "Samba":
+            return {**MARKET_PRICE, "variety": "Samba", "market_price": 136}
         return MARKET_PRICE
 
     @server.tool
     def get_guaranteed_price(variety: str) -> dict:
         if requests is not None:
             requests.append(("guaranteed", variety))
-        return GUARANTEED_PRICE
+        if variety == "Samba":
+            return {**GUARANTEED_PRICE, "variety": "Samba", "guaranteed_price": 120}
+        return GUARANTEED_PRICE if variety == "Nadu" else UNKNOWN_VARIETY
 
     return server
 
@@ -73,6 +80,49 @@ async def market_chat_service(monkeypatch, replies, server, details=None):
 async def run_chat(monkeypatch, replies, server, message="Check the market.", *, details=None):
     service, model = await market_chat_service(monkeypatch, replies, server, details)
     return await service.chat(message, user_id="farmer-market-test"), model
+
+
+@pytest.mark.parametrize(("alias", "canonical", "guaranteed", "weekly"), [
+    ("Samba rice", "Samba", 120, 136),
+    ("  sAmBa   PADDY  ", "Samba", 120, 136),
+    ("SAMBA", "Samba", 120, 136),
+    ("Nadu paddy", "Nadu", 110, 124),
+    ("  nADu\t RICE ", "Nadu", 110, 124),
+    ("nadu", "Nadu", 110, 124),
+])
+def test_variety_aliases_reach_both_market_tools(monkeypatch, alias, canonical, guaranteed, weekly):
+    requests = []
+    week = "2026-11-30"
+    reply, _ = asyncio.run(run_chat(monkeypatch, [
+        call("ask_market_agent", task=f"Check both prices for {alias} for {week}."),
+        call("get_guaranteed_price", variety=alias),
+        call("get_market_price", variety=alias, week_start=week),
+        AIMessage(content="Lookup complete."),
+        AIMessage(content="See the Market finding."),
+    ], fake_market(requests)))
+
+    assert requests == [("guaranteed", canonical), ("market", canonical, week)]
+    finding = reply.findings["market"]
+    assert finding.data["lookups"] == [
+        {**GUARANTEED_PRICE, "variety": canonical, "guaranteed_price": guaranteed},
+        {**MARKET_PRICE, "variety": canonical, "market_price": weekly},
+    ]
+    assert f"Guaranteed price for {canonical}: {guaranteed} LKR/kg (synthetic demo data)." in finding.summary
+
+
+def test_unsupported_variety_is_not_inferred(monkeypatch):
+    requests = []
+    variety = "Keeri Samba rice"
+    reply, _ = asyncio.run(run_chat(monkeypatch, [
+        call("ask_market_agent", task="Check both prices for Keeri Samba rice."),
+        call("get_guaranteed_price", variety=variety),
+        call("get_market_price", variety=variety, week_start="2026-11-30"),
+        AIMessage(content="Lookup complete."),
+        AIMessage(content="Prices unavailable."),
+    ], fake_market(requests)))
+
+    assert requests == [("guaranteed", variety), ("market", variety, "2026-11-30")]
+    assert reply.findings["market"].data == {"lookups": [UNKNOWN_VARIETY, UNKNOWN_VARIETY]}
 
 
 def test_market_prices_reach_advisory_as_grounded_synthetic_findings(monkeypatch):
@@ -153,7 +203,7 @@ def test_last_week_price_calls_market_only(monkeypatch, instant, expected_monday
     requests = []
     reply, model = asyncio.run(run_chat(monkeypatch, [
         call("ask_market_agent", task="Find the market price for Nadu last week."),
-        call("get_market_price", variety="Nadu", week_start="last week"),
+        call("get_market_price", variety="Nadu rice", week_start="last week"),
         AIMessage(content="Lookup complete."),
         AIMessage(content="See the Market finding."),
     ], fake_market(requests), message="What was the price of Nadu rice last week?"))

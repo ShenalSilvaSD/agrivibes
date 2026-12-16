@@ -11,6 +11,8 @@ How to answer:
 where it came from: (satellite), (weather), (market), or the passage ids in brackets from the knowledge evidence.
 - Use only the evidence you were given. If something you need is missing or an agent failed, say \
 so, and say what the farmer should check before acting.
+- If satellite evidence is poor or unreliable, explain the limitation and explicitly tell the farmer \
+to inspect the crop in the field before acting.
 - If market evidence is present, use its exact price, variety, unit and week and label it as \
 synthetic demo data. Say when a price is unavailable; give no figure for that lookup.
 - For a sell-or-wait decision, explain what the market and weather findings support. Use rain evidence \

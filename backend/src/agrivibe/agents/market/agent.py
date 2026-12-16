@@ -21,6 +21,11 @@ Prices are synthetic demo data. Say when a lookup is unavailable and keep the to
 Return the lookup results without making a recommendation."""
 
 UNAVAILABLE = "Market price information is unavailable."
+VARIETY_ALIASES = {
+    name.casefold() + suffix: name
+    for name in ("Nadu", "Samba")
+    for suffix in ("", " rice", " paddy")
+}
 
 
 def price_summary(tool_name: str, data: dict) -> str | None:
@@ -53,11 +58,18 @@ class MarketReport(AgentMiddleware):
 
     async def awrap_tool_call(self, request, handler):
         call = request.tool_call
-        week_start = call["args"].get("week_start")
+        args = call["args"]
+        variety = args.get("variety")
+        if call["name"] in MARKET_TOOL_NAMES and isinstance(variety, str):
+            canonical = VARIETY_ALIASES.get(" ".join(variety.casefold().split()))
+            if canonical and canonical != variety:
+                args = {**args, "variety": canonical}
+        week_start = args.get("week_start")
         if call["name"] == "get_market_price" and isinstance(week_start, str) and week_start.strip().lower() == "last week":
             today = datetime.now(ZoneInfo("Asia/Colombo")).date()
             monday = today - timedelta(days=today.weekday() + 7)
-            args = {**call["args"], "week_start": monday.isoformat()}
+            args = {**args, "week_start": monday.isoformat()}
+        if args != call["args"]:
             request = request.override(tool_call={**call, "args": args})
         try:
             return await handler(request)
