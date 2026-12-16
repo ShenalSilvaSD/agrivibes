@@ -1,4 +1,5 @@
 import asyncio
+import json
 from uuid import UUID
 
 import pytest
@@ -7,6 +8,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.store.memory import InMemoryStore
 
 from agrivibe.agents.advisory import build_advisory_agent
+from agrivibe.agents.advisory.prompts import SYSTEM_PROMPT as ADVISORY_PROMPT
 from agrivibe.agents.farm_context import build_farm_context_agent
 from agrivibe.agents.fieldoracle import build_fieldoracle_agent
 from agrivibe.agents.orchestrator import build_orchestrator
@@ -18,7 +20,13 @@ from agrivibe.dependencies import get_chat_service
 from agrivibe.main import app
 from agrivibe.service.chatting import ChatService
 from tests.conftest import upload
-from tests.fakes import ScriptedChatModel, ScriptedOrchestratorModel, load_fake_fieldsat, question_details
+from tests.fakes import (
+    POOR_SATELLITE,
+    ScriptedChatModel,
+    ScriptedOrchestratorModel,
+    load_fake_fieldsat,
+    question_details,
+)
 
 MINNERIYA = "SL-PADDY-MINNERIYA"
 REQUIREMENTS = {"field_id": MINNERIYA, "crop": "paddy", "problem": "is the field stressed", "timeframe": "now"}
@@ -279,11 +287,12 @@ def test_unclear_clarification_keeps_the_known_problem_and_counts_the_repeat(cli
     [
         pytest.param(
             "I'm still not sure", question_details(),
-            "I need the field name or ID before I can answer.", id="field-still-missing",
+            "The field is still unknown, so I cannot give field-specific advice.", id="field-still-missing",
         ),
         pytest.param(
             "Minneriya", question_details(field_id="Minneriya"),
-            "I need to know what problem you are seeing before I can answer.", id="field-resolved-on-last-reply",
+            "The problem is still unknown, so I cannot give advice on what action to take.",
+            id="field-resolved-on-last-reply",
         ),
     ],
 )
@@ -539,3 +548,33 @@ def test_a_decision_ends_with_the_advisory_agent(client, vector_store, clarified
     assert "weather:\n46 mm of rain expected in 48 hours.\nData: {" in sent
     assert '"heavy_rain_expected": true' in sent
     assert f"knowledge:\nDo not spray before rain. [{passage}]" in sent
+
+
+def test_advisory_receives_poor_satellite_evidence_and_field_inspection_guidance(client, vector_store):
+    field_id = POOR_SATELLITE["field_id"]
+    decision = f"Should I spray fungicide on {field_id} this week for leaf blast?"
+    requirements = {"field_id": field_id, "crop": "paddy", "problem": "leaf blast", "timeframe": "this week"}
+    _, models = use_orchestrator(
+        vector_store,
+        questions=[question_details("farm_decision", field_id, "leaf blast")],
+        orchestrator=[
+            calls(("save_requirements", requirements)),
+            calls(("ask_farm_context_agent", {"task": "Check satellite data quality."})),
+            calls(("ask_advisory_agent", {"decision": decision})),
+        ],
+        farm_context=[
+            calls(("get_satellite_analysis", {"field_id": field_id, "comparison_days": 14})),
+            AIMessage(content="Satellite report received."),
+        ],
+        advisory=[AIMessage(content="Wait.")],
+    )
+
+    chat(client, decision)
+
+    system, task = models["advisory"].received[0]
+    assert system.text == ADVISORY_PROMPT
+    assert "If satellite evidence is poor or unreliable, explain the limitation" in system.text
+    assert "inspect the crop in the field before acting" in system.text
+    assert "Never diagnose a pest or a disease from satellite or weather numbers" in system.text
+    data = next(line.removeprefix("Data: ") for line in task.text.splitlines() if line.startswith("Data: "))
+    assert json.loads(data) == POOR_SATELLITE

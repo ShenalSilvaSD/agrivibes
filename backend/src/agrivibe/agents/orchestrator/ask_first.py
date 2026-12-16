@@ -14,8 +14,8 @@ CLARIFICATION_QUESTIONS = {
     "problem": "What problem are you seeing in the field?",
 }
 MISSING_DETAIL_STATEMENTS = {
-    "field": "I need the field name or ID before I can answer.",
-    "problem": "I need to know what problem you are seeing before I can answer.",
+    "field": "The field is still unknown, so I cannot give field-specific advice.",
+    "problem": "The problem is still unknown, so I cannot give advice on what action to take.",
 }
 
 QUESTION_DETAILS_PROMPT = """Classify the farmer's latest message and extract its explicit details.

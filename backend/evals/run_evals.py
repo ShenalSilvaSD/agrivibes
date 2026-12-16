@@ -17,13 +17,14 @@ import statistics
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import uuid4
 
 from langfuse import Evaluation
 from langfuse.langchain import CallbackHandler
 
 from agrivibe.core.tracing import create_langfuse
 from agrivibe.dependencies import get_settings
-from evals.harness import Item, build_service, deterministic_checks, evidence_text, load_items, pinecone_available
+from evals.harness import Item, Turn, build_service, deterministic_checks, evidence_text, load_items, pinecone_available
 from evals.judge import Judge
 
 DATASET = "agrivibe-golden"
@@ -33,32 +34,80 @@ RESULTS = Path(__file__).parent / "results"
 class Runner:
     """Answers and scores golden items, with the agents and judge built once (in the one event loop we use)."""
 
-    def __init__(self, service, judge: Judge, settings, langfuse=None):
+    def __init__(self, service, judge: Judge, settings, langfuse=None, *, use_pinecone=False):
         self.service, self.judge, self.settings, self.langfuse = service, judge, settings, langfuse
+        self.use_pinecone = use_pinecone
 
-    async def answer(self, item: Item, tag: str) -> dict:
-        """Runs one golden question through AgriVibe. Traced into the current experiment item when on Langfuse."""
-        service = self.service
+    async def _chat(self, service, message, user_id, thread_id=None):
         if self.langfuse is not None:
             # A plain handler nests under the experiment item's span. Safe without a lock: chat() reads
             # service.tracer before its first await, so concurrent items can't swap it mid-call.
             service.tracer = CallbackHandler(public_key=self.settings.langfuse_public_key)
-        reply = await service.chat(item.input, user_id=f"eval-{item.id}-{tag}")
-        return {"answer": reply.answer, "tools": reply.tools_called, "evidence": evidence_text(reply.findings),
-                "guardrails": reply.guardrails}
+        if thread_id is None:
+            return await service.chat(message, user_id=user_id)
+        return await service.chat(message, user_id=user_id, thread_id=thread_id)
+
+    async def answer(self, item: Item, tag: str) -> dict:
+        """Isolate farmer memory per execution. Setup seeds that memory in a separate chat."""
+        user_id = f"eval-{item.id}-{tag}-{uuid4().hex}"
+        # Keep the shared service intact even when outage and healthy items run concurrently.
+        service = self.service
+        if not item.market_available:
+            service = await build_service(self.settings, self.use_pinecone, market_available=False)
+        output = {}
+        if item.setup:
+            output["setup"] = turn_output(await self._chat(service, item.setup.input, user_id))
+        if item.turns:
+            thread_id = None
+            output["turns"] = []
+            for turn in item.turns:
+                reply = await self._chat(service, turn.input, user_id, thread_id)
+                thread_id = reply.thread_id
+                if not thread_id:
+                    raise ValueError("Missing thread_id in scenario response")
+                output["turns"].append({"input": turn.input, **turn_output(reply)})
+        else:
+            reply = await self._chat(service, item.input, user_id)
+        return {**output, "answer": reply.answer, "tools": reply.tools_called,
+                "evidence": evidence_text(reply.findings), "guardrails": reply.guardrails}
 
     async def score(self, item: Item, output: dict) -> dict[str, tuple[bool, str]]:
         checks = deterministic_checks(item, output["answer"], output["tools"])
+        question = item.input
+        if item.setup:
+            checks.update(turn_checks("setup", item.setup, output["setup"]))
+        if item.turns:
+            history = []
+            for n, (turn, actual) in enumerate(zip(item.turns, output["turns"], strict=True), 1):
+                checks.update(turn_checks(f"turn_{n}", turn, actual))
+                history.append(f"Farmer: {turn.input}")
+                if n < len(item.turns):
+                    history.append(f"AgriVibe: {actual['answer']}")
+            question = "\n".join(history)
         if all(ok for ok, _ in checks.values()):  # the judge only scores what code can't
-            verdict = await self.judge.grade(item.input, output["answer"], item.rubric, output["evidence"])
+            verdict = await self.judge.grade(question, output["answer"], item.rubric, output["evidence"])
             checks["judge"] = (verdict.passed, verdict.reason)
         else:
             checks["judge"] = (False, "skipped: a deterministic check failed")
         return checks
 
 
+def turn_output(reply) -> dict:
+    return {"answer": reply.answer, "tools": reply.tools_called, "status": reply.status,
+            "thread_id": reply.thread_id, "guardrails": reply.guardrails}
+
+
+def turn_checks(label: str, turn: Turn, actual: dict) -> dict[str, tuple[bool, str]]:
+    checks = {}
+    for key, expected in (("status", turn.expected_status), ("tools", turn.expected_tools)):
+        if expected is not None:
+            checks[f"{label}_{key}"] = (actual[key] == expected, f"expected {expected}, got {actual[key]}")
+    return checks
+
+
 def item_result(item: Item, output: dict, checks: dict) -> dict:
     return {"pass": all(ok for ok, _ in checks.values()), "answer": output["answer"], "tools": output["tools"],
+            **{key: output[key] for key in ("setup", "turns") if key in output},
             "guardrails": output["guardrails"], "checks": {k: {"pass": ok, "reason": r} for k, (ok, r) in checks.items()}}
 
 
@@ -83,14 +132,14 @@ async def run_local(runner: Runner, items: list[Item], run_name: str, concurrenc
 
 async def run_langfuse(runner: Runner, items: list[Item], run_name: str, concurrency: int) -> dict:
     """One run as a Langfuse experiment run on the `agrivibe-golden` dataset."""
-    by_question = {i.input: i for i in items}
+    by_id = {i.id: i for i in items}
     results: dict[str, dict] = {}
 
     async def task(*, item, **_):
-        return await runner.answer(by_question[item.input["question"]], run_name)
+        return await runner.answer(by_id[item.id], run_name)
 
     async def evaluator(*, input, output, **_):
-        golden = by_question[input["question"]]
+        golden = by_id[input["scenario_id"]]
         checks = await runner.score(golden, output)
         results[golden.id] = item_result(golden, output, checks)
         scores = [Evaluation(name=name, value=1.0 if ok else 0.0, comment=reason) for name, (ok, reason) in checks.items()]
@@ -117,7 +166,10 @@ def upload_golden(langfuse, items: list[Item]) -> None:
         langfuse.create_dataset(name=DATASET, description="AgriVibe golden set (evals/golden.jsonl)")
     for item in items:
         langfuse.create_dataset_item(
-            dataset_name=DATASET, id=item.id, input={"question": item.input},
+            dataset_name=DATASET, id=item.id,
+            input={"scenario_id": item.id, "question": item.input or item.turns[0].input,
+                   **({"turns": [t.input for t in item.turns]} if item.turns else {}),
+                   **({"setup": item.setup.input} if item.setup else {})},
             expected_output={"rubric": item.rubric, "trajectory": item.trajectory, "must_not": item.must_not},
             metadata={"tags": item.tags},
         )
@@ -157,7 +209,8 @@ async def main(args) -> None:
         items = [i for i in items if "knowledge" not in i.tags]
     langfuse = None if args.no_langfuse else create_langfuse(settings)
     service = await build_service(settings, use_pinecone)
-    runner = Runner(service, Judge(settings.judge_model, settings.openai_api_key.get_secret_value()), settings, langfuse)
+    judge = Judge(settings.judge_model, settings.openai_api_key.get_secret_value())
+    runner = Runner(service, judge, settings, langfuse, use_pinecone=use_pinecone)
     if langfuse is not None:
         upload_golden(langfuse, items)
     label = args.run_name or datetime.now().strftime("%H%M%S")

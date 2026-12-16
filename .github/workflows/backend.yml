@@ -81,6 +81,8 @@ jobs:
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           PINECONE_API_KEY: unused
+          CHAT_MODEL: openai:gpt-6-luna
+          JUDGE_MODEL: openai:gpt-6-luna
         run: uv run python -m evals.run_evals --set smoke --runs 2 --no-langfuse --no-pinecone
       - name: Gate
         if: steps.changed.outputs.agent == 'true'
