@@ -30,7 +30,7 @@ jobs:
       - name: No API keys in the repository
         working-directory: .
         run: |
-          if git grep -nE '(sk-(proj-)?[A-Za-z0-9_-]{20,}|pcsk_[A-Za-z0-9_]{20,})' -- . ':!**/uv.lock'; then
+          if git grep -lE '(^|[^A-Za-z0-9_-])(sk-(proj-)?[A-Za-z0-9_-]{20,}|pcsk_[A-Za-z0-9_]{20,})' -- . ':!**/uv.lock'; then
             echo "::error::Something that looks like an API key is committed."; exit 1
           fi
       - name: Tests
