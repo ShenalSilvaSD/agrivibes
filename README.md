@@ -61,3 +61,4 @@ The test suites use fakes. Real-model evaluation needs an OpenAI key, and the fu
 - [Architecture diagram](docs/architecture.md)
 - [EC2 deployment and operations](docs/deployment.md)
 - [Evaluation results and trace evidence](docs/evaluation.md)
+- [Demo video](docs/demo-video.md)
